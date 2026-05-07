@@ -79,14 +79,26 @@ pub fn scan(projects_root: &Path) -> Result<Vec<Session>> {
         if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
             continue;
         }
-        if let Ok(s) = read_session(path) {
+        let fallback_cwd = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .and_then(decode_project_dir);
+        if let Ok(s) = read_session(path, fallback_cwd) {
             out.push(s);
         }
     }
     Ok(out)
 }
 
-fn read_session(path: &Path) -> Result<Session> {
+fn decode_project_dir(name: &str) -> Option<PathBuf> {
+    let stripped = name.strip_prefix('-')?;
+    let decoded = format!("/{}", stripped.replace('-', "/"));
+    let p = PathBuf::from(&decoded);
+    if p.is_dir() { Some(p) } else { None }
+}
+
+fn read_session(path: &Path, fallback_cwd: Option<PathBuf>) -> Result<Session> {
     let id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -140,10 +152,19 @@ fn read_session(path: &Path) -> Result<Session> {
         }
     }
 
+    // If the recorded cwd no longer exists, fall back to the path decoded from the
+    // Claude project directory name (handles repo moves/renames).
+    let resolved_cwd = match &cwd {
+        Some(c) if std::path::Path::new(c).is_dir() => cwd,
+        _ => fallback_cwd
+            .map(|p| p.to_string_lossy().to_string())
+            .or(cwd),
+    };
+
     Ok(Session {
         id,
         path: path.to_path_buf(),
-        cwd,
+        cwd: resolved_cwd,
         git_branch,
         first_prompt,
         custom_title,
