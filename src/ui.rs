@@ -52,7 +52,7 @@ struct App {
 }
 
 struct PendingDelete {
-    session_path: PathBuf,
+    session_paths: Vec<PathBuf>,
     label: String,
 }
 
@@ -216,6 +216,7 @@ impl App {
             }
             KeyCode::Char('b') => self.enter_bookmarks(),
             KeyCode::Char('d') => self.action_start_delete(),
+            KeyCode::Char('D') => self.action_start_bulk_delete(),
             KeyCode::Char('r') => {
                 self.refresh();
                 self.show_toast("refreshed");
@@ -268,31 +269,25 @@ impl App {
 
         if !worktree.is_dir() {
             self.show_toast(format!("path no longer exists: {}", worktree.display()));
-            if let Some(s) = self.current_session() {
-                let _ = launch::copy_resume_cmd(&worktree_str, &s.id);
-            }
+            let id = self.current_session().map(|s| s.id.clone());
+            let _ = launch::copy_resume_cmd(&worktree_str, id.as_deref());
             return;
         }
 
-        let Some(session) = self.current_session() else {
-            match launch::open_in_vscode(&worktree) {
-                Ok(()) => self.show_toast(format!(
-                    "opened {} in VS Code (no session to resume)",
-                    worktree.display()
-                )),
-                Err(e) => self.show_toast(format!("vscode failed: {e}")),
-            }
-            return;
-        };
-        let id = session.id.clone();
+        let id = self.current_session().map(|s| s.id.clone());
 
-        match launch::open_vscode_with_integrated_resume(&worktree, &id) {
+        match launch::open_vscode_with_integrated_resume(&worktree, id.as_deref()) {
             Ok(_) => {
-                let _ = launch::copy_resume_cmd(&worktree_str, &id);
-                self.show_toast(format!(
-                    "VS Code opening — Claude will resume {} in integrated terminal (also in clipboard as fallback)",
-                    &id[..8.min(id.len())]
-                ));
+                let _ = launch::copy_resume_cmd(&worktree_str, id.as_deref());
+                match &id {
+                    Some(id) => self.show_toast(format!(
+                        "VS Code opening — Claude will resume {} in integrated terminal (also in clipboard as fallback)",
+                        &id[..8.min(id.len())]
+                    )),
+                    None => self.show_toast(
+                        "VS Code opening — Claude will launch fresh in integrated terminal (also in clipboard as fallback)",
+                    ),
+                }
             }
             Err(e) => {
                 self.show_toast(format!("vscode+resume failed: {e}"));
@@ -301,12 +296,17 @@ impl App {
     }
 
     fn action_copy_cmd(&mut self) {
-        let (cwd, id) = match (self.current_worktree(), self.current_session()) {
-            (Some(w), Some(s)) => (w.path.to_string_lossy().to_string(), s.id.clone()),
-            _ => return,
+        let Some(w) = self.current_worktree() else {
+            return;
         };
-        match launch::copy_resume_cmd(&cwd, &id) {
-            Ok(_) => self.show_toast("resume cmd copied to clipboard"),
+        let cwd = w.path.to_string_lossy().to_string();
+        let id = self.current_session().map(|s| s.id.clone());
+        match launch::copy_resume_cmd(&cwd, id.as_deref()) {
+            Ok(_) => self.show_toast(if id.is_some() {
+                "resume cmd copied to clipboard"
+            } else {
+                "launch cmd copied to clipboard (no session to resume)"
+            }),
             Err(e) => self.show_toast(format!("clipboard failed: {e}")),
         }
     }
@@ -322,8 +322,34 @@ impl App {
             .or_else(|| s.first_prompt.clone().map(|p| p.chars().take(60).collect()))
             .unwrap_or_else(|| format!("session {}", &s.id[..8.min(s.id.len())]));
         self.pending_delete = Some(PendingDelete {
-            session_path: s.path.clone(),
+            session_paths: vec![s.path.clone()],
             label: title,
+        });
+    }
+
+    fn action_start_bulk_delete(&mut self) {
+        let Some(w) = self.current_worktree() else {
+            self.show_toast("no worktree selected");
+            return;
+        };
+        if w.repo != "(other)" {
+            self.show_toast("bulk delete is only for orphaned session groups");
+            return;
+        }
+        if w.path.is_dir() {
+            self.show_toast("worktree path still exists — delete sessions individually with 'd'");
+            return;
+        }
+        let sessions = self.current_sessions();
+        if sessions.is_empty() {
+            self.show_toast("no sessions in this group");
+            return;
+        }
+        let session_paths: Vec<PathBuf> = sessions.iter().map(|s| s.path.clone()).collect();
+        let label = format!("{} sessions — {}", session_paths.len(), w.path.display());
+        self.pending_delete = Some(PendingDelete {
+            session_paths,
+            label,
         });
     }
 
@@ -331,21 +357,30 @@ impl App {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 let Some(pd) = self.pending_delete.take() else { return; };
-                match trash::trash_session(&pd.session_path) {
-                    Ok(dest) => {
-                        self.refresh();
-                        // keep selection in bounds
-                        let n = self.current_sessions().len();
-                        if let Some(cur) = self.sess_state.selected() {
-                            if n == 0 {
-                                self.sess_state.select(Some(0));
-                            } else if cur >= n {
-                                self.sess_state.select(Some(n - 1));
-                            }
-                        }
-                        self.show_toast(format!("moved to trash: {}", dest.display()));
+                let total = pd.session_paths.len();
+                let mut ok = 0usize;
+                let mut last_err: Option<String> = None;
+                for path in &pd.session_paths {
+                    match trash::trash_session(path) {
+                        Ok(_) => ok += 1,
+                        Err(e) => last_err = Some(e.to_string()),
                     }
-                    Err(e) => self.show_toast(format!("delete failed: {e}")),
+                }
+                self.refresh();
+                // keep selection in bounds
+                let n = self.current_sessions().len();
+                if let Some(cur) = self.sess_state.selected() {
+                    if n == 0 {
+                        self.sess_state.select(Some(0));
+                    } else if cur >= n {
+                        self.sess_state.select(Some(n - 1));
+                    }
+                }
+                match last_err {
+                    None => self.show_toast(format!("moved {ok} session(s) to trash")),
+                    Some(e) => self.show_toast(format!(
+                        "moved {ok}/{total} to trash — last error: {e}"
+                    )),
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -356,17 +391,22 @@ impl App {
     }
 
     fn action_resume(&mut self) {
-        let (cwd, id) = match (self.current_worktree(), self.current_session()) {
-            (Some(w), Some(s)) => (w.path.to_string_lossy().to_string(), s.id.clone()),
-            _ => return,
+        let Some(w) = self.current_worktree() else {
+            return;
         };
+        let cwd = w.path.to_string_lossy().to_string();
+        let id = self.current_session().map(|s| s.id.clone());
         if self.config.terminal == "clipboard" {
-            match launch::copy_resume_cmd(&cwd, &id) {
-                Ok(_) => self.show_toast("resume cmd copied — paste into your terminal"),
+            match launch::copy_resume_cmd(&cwd, id.as_deref()) {
+                Ok(_) => self.show_toast(if id.is_some() {
+                    "resume cmd copied — paste into your terminal"
+                } else {
+                    "launch cmd copied — paste into your terminal (no session to resume)"
+                }),
                 Err(e) => self.show_toast(format!("clipboard failed: {e}")),
             }
         } else {
-            match launch::spawn_terminal(&self.config.terminal, &cwd, &id) {
+            match launch::spawn_terminal(&self.config.terminal, &cwd, id.as_deref()) {
                 Ok(()) => self.show_toast(format!("launched {} at {}", self.config.terminal, cwd)),
                 Err(e) => self.show_toast(format!("terminal spawn failed: {e}")),
             }
@@ -458,7 +498,7 @@ fn render_delete_confirm(f: &mut ratatui::Frame, area: Rect, pd: &PendingDelete)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Delete session ")
+                .title(" Move to trash ")
                 .border_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
         )
         .wrap(Wrap { trim: false });
@@ -580,6 +620,12 @@ fn render_worktrees(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 Style::default().fg(Color::Red),
             ));
         }
+        if w.repo == "(other)" && !w.path.is_dir() {
+            spans.push(Span::styled(
+                "  [gone]",
+                Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+            ));
+        }
         items.push(ListItem::new(Line::from(spans)));
     }
 
@@ -643,7 +689,7 @@ fn render_sessions(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
     let items: Vec<ListItem> = if sessions.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
-            "(no sessions for this worktree)",
+            "(no sessions — enter/v/c will launch fresh claude here)",
             Style::default().fg(Color::DarkGray),
         )))]
     } else {
@@ -721,7 +767,7 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let text = if app.view == View::Bookmarks {
         "type to search  ↑/↓ move  enter open in browser  esc back  ^C quit"
     } else {
-        "j/k move  tab switch  enter copy-cmd  v vscode+integrated  b bookmarks  d delete  r refresh  q quit"
+        "j/k move  tab switch  enter copy-cmd  v vscode+integrated  b bookmarks  d delete  D delete-gone-group  r refresh  q quit"
     };
     let p = Paragraph::new(Span::styled(
         text,

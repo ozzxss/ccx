@@ -15,22 +15,12 @@ pub fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn open_in_vscode(path: &Path) -> Result<()> {
-    Command::new("code")
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("spawn `code`")?;
-    Ok(())
-}
-
 /// Open VS Code at `worktree` with a tasks.json that auto-runs
 /// `claude --resume <session_id>` in the integrated terminal on folder open.
 ///
 /// Returns true if `.vscode/tasks.json` was created or modified.
 /// Caller is responsible for any clipboard fallback for the "already-open" case.
-pub fn open_vscode_with_integrated_resume(worktree: &Path, session_id: &str) -> Result<bool> {
+pub fn open_vscode_with_integrated_resume(worktree: &Path, session_id: Option<&str>) -> Result<bool> {
     let modified = write_resume_task(worktree, session_id)?;
 
     Command::new("code")
@@ -43,18 +33,22 @@ pub fn open_vscode_with_integrated_resume(worktree: &Path, session_id: &str) -> 
     Ok(modified)
 }
 
-pub fn write_resume_task(worktree: &Path, session_id: &str) -> Result<bool> {
+pub fn write_resume_task(worktree: &Path, session_id: Option<&str>) -> Result<bool> {
     let vscode_dir = worktree.join(".vscode");
     fs::create_dir_all(&vscode_dir).context("create .vscode dir")?;
     let tasks_path = vscode_dir.join("tasks.json");
     upsert_ccx_task(&tasks_path, session_id)
 }
 
-fn upsert_ccx_task(path: &Path, session_id: &str) -> Result<bool> {
+fn upsert_ccx_task(path: &Path, session_id: Option<&str>) -> Result<bool> {
+    let command = match session_id {
+        Some(id) => format!("claude --resume {}", id),
+        None => "claude".to_string(),
+    };
     let new_task = serde_json::json!({
         "label": CCX_TASK_LABEL,
         "type": "shell",
-        "command": format!("claude --resume {}", session_id),
+        "command": command,
         "presentation": {
             "reveal": "always",
             "panel": "new",
@@ -111,15 +105,21 @@ fn upsert_ccx_task(path: &Path, session_id: &str) -> Result<bool> {
     Ok(changed)
 }
 
-pub fn copy_resume_cmd(cwd: &str, session_id: &str) -> Result<String> {
-    let cmd = format!("cd {} && claude --resume {}", cwd, session_id);
+pub fn copy_resume_cmd(cwd: &str, session_id: Option<&str>) -> Result<String> {
+    let cmd = match session_id {
+        Some(id) => format!("cd {} && claude --resume {}", cwd, id),
+        None => format!("cd {} && claude", cwd),
+    };
     let mut cb = arboard::Clipboard::new().context("open clipboard")?;
     cb.set_text(cmd.clone()).context("set clipboard text")?;
     Ok(cmd)
 }
 
-pub fn spawn_terminal(terminal: &str, cwd: &str, session_id: &str) -> Result<()> {
-    let cmd = format!("claude --resume {}", session_id);
+pub fn spawn_terminal(terminal: &str, cwd: &str, session_id: Option<&str>) -> Result<()> {
+    let cmd = match session_id {
+        Some(id) => format!("claude --resume {}", id),
+        None => "claude".to_string(),
+    };
     match terminal {
         "gnome-terminal" => {
             Command::new("gnome-terminal")

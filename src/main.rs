@@ -41,7 +41,7 @@ fn write_tasks_debug(args: &[String]) -> Result<()> {
     let session_id = args
         .get(2)
         .ok_or_else(|| anyhow::anyhow!("usage: ccx --write-tasks <worktree> <session-id>"))?;
-    let changed = launch::write_resume_task(std::path::Path::new(worktree), session_id)?;
+    let changed = launch::write_resume_task(std::path::Path::new(worktree), Some(session_id.as_str()))?;
     println!("wrote .vscode/tasks.json at {} (changed={})", worktree, changed);
     Ok(())
 }
