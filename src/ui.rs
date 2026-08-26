@@ -316,11 +316,7 @@ impl App {
             self.show_toast("no session selected");
             return;
         };
-        let title = s
-            .custom_title
-            .clone()
-            .or_else(|| s.first_prompt.clone().map(|p| p.chars().take(60).collect()))
-            .unwrap_or_else(|| format!("session {}", &s.id[..8.min(s.id.len())]));
+        let title = s.display_title();
         self.pending_delete = Some(PendingDelete {
             session_paths: vec![s.path.clone()],
             label: title,
@@ -731,10 +727,10 @@ fn session_to_item(s: &Session) -> ListItem<'static> {
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
-        None => Line::from(Span::styled(
-            "◇ (untitled)",
-            Style::default().fg(Color::DarkGray),
-        )),
+        None => Line::from(vec![
+            Span::styled("◇ ", Style::default().fg(Color::DarkGray)),
+            Span::styled(s.display_title(), Style::default().fg(Color::DarkGray)),
+        ]),
     };
 
     let meta = Line::from(vec![

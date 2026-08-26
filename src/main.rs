@@ -64,7 +64,7 @@ fn print_sessions(projects_root: &std::path::Path) -> Result<()> {
     for s in &sessions {
         let age = ui::humanize_age(s.mtime);
         let size = ui::humanize_size(s.size);
-        let title = s.custom_title.clone().unwrap_or_else(|| "(untitled)".into());
+        let title = s.display_title();
         let preview: String = s
             .first_prompt
             .clone()
@@ -138,10 +138,7 @@ fn print_joined(cfg: &config::Config, projects_root: &std::path::Path) -> Result
 
 fn print_joined_session(s: &session::Session) {
     let age = ui::humanize_age(s.mtime);
-    let title = s
-        .custom_title
-        .clone()
-        .unwrap_or_else(|| "(untitled)".into());
+    let title = s.display_title();
     let preview: String = s
         .first_prompt
         .clone()
