@@ -1,7 +1,10 @@
 mod bookmarks;
+mod cli;
 mod config;
 mod launch;
+mod search;
 mod session;
+mod topics;
 mod trash;
 mod ui;
 mod worktree;
@@ -26,6 +29,12 @@ fn main() -> Result<()> {
         Some("--worktrees") => print_worktrees(&cfg),
         Some("--join") => print_joined(&cfg, &projects_root),
         Some("--write-tasks") => write_tasks_debug(&args),
+        Some("--run-handoff") => launch::run_handoff(args.get(1).map(|s| s.as_str()).unwrap_or("")),
+        Some("topics") => cli::topics_cmd(&cfg, &projects_root, args[1..].to_vec()),
+        Some("topic") => cli::topic_cmd(&cfg, &projects_root, args[1..].to_vec()),
+        Some("search") => cli::search_cmd(&cfg, &projects_root, args[1..].to_vec()),
+        Some("handoff") => cli::handoff_cmd(&cfg, &projects_root, args[1..].to_vec()),
+        Some("root") => cli::root_cmd(&cfg, &projects_root, args[1..].to_vec()),
         Some("--help") | Some("-h") => {
             print_help();
             Ok(())
@@ -54,6 +63,13 @@ fn print_help() {
     println!("  ccx --sessions     dump scanned sessions to stdout");
     println!("  ccx --worktrees    dump discovered worktrees to stdout");
     println!("  ccx --join         dump worktrees with their sessions");
+    println!();
+    println!("topics & root chat:");
+    println!("  ccx root [--new]   open the root chat (a read-only Claude session that dispatches work)");
+    println!("  ccx topics [--all] [--json]");
+    println!("  ccx topic show|set|note|done|left-off|new|adopt ...");
+    println!("  ccx search <words...>        topics, resolution notes and all transcripts");
+    println!("  ccx handoff <target>         open Claude in a worktree/topic in a new Warp tab (nothing typed for you)");
     println!();
     println!("config: ~/.config/ccx/config.toml");
 }

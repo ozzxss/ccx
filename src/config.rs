@@ -8,6 +8,18 @@ pub struct Config {
     pub repo_roots: Vec<String>,
     #[serde(default = "default_terminal")]
     pub terminal: String,
+    /// Where handoffs, topics and the root chat open. Same values as `terminal`.
+    #[serde(default = "default_handoff_terminal")]
+    pub handoff_terminal: String,
+    /// Home for non-repo topics (`<home>/<slug>/`) and the root chat (`<home>/_root/`).
+    #[serde(default = "default_topics_home")]
+    pub topics_home: String,
+    /// Model used for the background "where I left off" / resolution summaries.
+    #[serde(default = "default_summary_model")]
+    pub summary_model: String,
+    /// Prefix for new worktree dirs and branches: `<prefix>-<KEY>` / `<prefix>/<KEY>`.
+    #[serde(default = "default_branch_prefix")]
+    pub branch_prefix: String,
 }
 
 fn default_repo_roots() -> Vec<String> {
@@ -18,11 +30,31 @@ fn default_terminal() -> String {
     "clipboard".to_string()
 }
 
+fn default_handoff_terminal() -> String {
+    "warp".to_string()
+}
+
+fn default_topics_home() -> String {
+    "~/aescape/topics".to_string()
+}
+
+fn default_summary_model() -> String {
+    "haiku".to_string()
+}
+
+fn default_branch_prefix() -> String {
+    "om".to_string()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             repo_roots: default_repo_roots(),
             terminal: default_terminal(),
+            handoff_terminal: default_handoff_terminal(),
+            topics_home: default_topics_home(),
+            summary_model: default_summary_model(),
+            branch_prefix: default_branch_prefix(),
         }
     }
 }
@@ -40,6 +72,10 @@ impl Config {
 
     pub fn expanded_repo_roots(&self) -> Vec<PathBuf> {
         self.repo_roots.iter().map(|s| expand_tilde(s)).collect()
+    }
+
+    pub fn topics_home(&self) -> PathBuf {
+        expand_tilde(&self.topics_home)
     }
 }
 

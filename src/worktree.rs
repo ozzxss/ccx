@@ -117,3 +117,46 @@ fn git_is_dirty(path: &Path) -> bool {
         _ => false,
     }
 }
+
+/// Free space, in GiB, on the filesystem holding `path`.
+pub fn free_gib(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64) >> 30)
+}
+
+/// `<repo>/.claude/worktrees/<name>` on a new branch off the repo's default
+/// branch (falls back to the current HEAD). Returns the new path.
+pub fn create(repo_dir: &Path, name: &str, branch: &str) -> Result<PathBuf> {
+    let path = repo_dir.join(".claude").join("worktrees").join(name);
+    if path.exists() {
+        anyhow::bail!("{} already exists", path.display());
+    }
+    let base = ["origin/HEAD", "origin/main", "origin/master", "main", "master", "HEAD"]
+        .into_iter()
+        .find(|r| {
+            Command::new("git")
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["rev-parse", "--verify", "--quiet", r])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+        .unwrap_or("HEAD");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["worktree", "add", "-b", branch])
+        .arg(&path)
+        .arg(base)
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!("git worktree add failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(path)
+}

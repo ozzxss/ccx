@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const CCX_TASK_LABEL: &str = "ccx: resume Claude session";
@@ -116,10 +117,18 @@ pub fn copy_resume_cmd(cwd: &str, session_id: Option<&str>) -> Result<String> {
 }
 
 pub fn spawn_terminal(terminal: &str, cwd: &str, session_id: Option<&str>) -> Result<()> {
+    if terminal == "warp" {
+        let title = Path::new(cwd).file_name().and_then(|n| n.to_str()).unwrap_or("claude");
+        return spawn_warp(&HandoffSpec::new(cwd, session_id, None, title));
+    }
     let cmd = match session_id {
         Some(id) => format!("claude --resume {}", id),
         None => "claude".to_string(),
     };
+    spawn_terminal_cmd(terminal, cwd, &cmd)
+}
+
+fn spawn_terminal_cmd(terminal: &str, cwd: &str, cmd: &str) -> Result<()> {
     match terminal {
         "gnome-terminal" => {
             Command::new("gnome-terminal")
@@ -169,4 +178,167 @@ pub fn spawn_terminal(terminal: &str, cwd: &str, session_id: Option<&str>) -> Re
         other => anyhow::bail!("unknown terminal: {}", other),
     }
     Ok(())
+}
+
+// ───────────────────────────── handoffs ─────────────────────────────
+
+/// "Open Claude here, like this." `claude_args` come before the optional
+/// initial `prompt` (e.g. `["--resume", "<id>"]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffSpec {
+    pub cwd: String,
+    #[serde(default)]
+    pub claude_args: Vec<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub title: String,
+}
+
+impl HandoffSpec {
+    pub fn new(cwd: &str, session_id: Option<&str>, prompt: Option<String>, title: &str) -> Self {
+        Self {
+            cwd: cwd.to_string(),
+            claude_args: session_id
+                .map(|id| vec!["--resume".to_string(), id.to_string()])
+                .unwrap_or_default(),
+            prompt,
+            title: title.to_string(),
+        }
+    }
+
+    fn claude_argv(&self) -> Vec<String> {
+        let mut v = self.claude_args.clone();
+        if let Some(p) = &self.prompt {
+            v.push(p.clone());
+        }
+        v
+    }
+
+    /// `claude ...` as a line a shell can run.
+    pub fn shell_command(&self) -> String {
+        let mut parts = vec!["claude".to_string()];
+        parts.extend(self.claude_argv().iter().map(|a| shell_quote(a)));
+        parts.join(" ")
+    }
+}
+
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn handoffs_dir() -> PathBuf {
+    crate::topics::state_dir().join("handoffs")
+}
+
+fn write_spec(spec: &HandoffSpec) -> Result<PathBuf> {
+    let dir = handoffs_dir();
+    fs::create_dir_all(&dir).context("create ~/.ccx/handoffs")?;
+    // Specs are only read once, right after being written.
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 7 * 86_400);
+            if old {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("{millis}-{}.json", std::process::id()));
+    fs::write(&path, serde_json::to_string_pretty(spec)?).context("write handoff spec")?;
+    Ok(path)
+}
+
+/// `ccx --run-handoff <spec>`: chdir and replace this process with `claude`.
+/// Only returns on failure.
+pub fn run_handoff(spec_path: &str) -> Result<()> {
+    let spec: HandoffSpec = serde_json::from_str(&fs::read_to_string(spec_path).context("read handoff spec")?)
+        .context("parse handoff spec")?;
+    exec_claude(&spec)
+}
+
+pub fn exec_claude(spec: &HandoffSpec) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new("claude");
+    cmd.args(spec.claude_argv()).current_dir(&spec.cwd);
+    if !spec.title.is_empty() {
+        // Claude Code retitles the terminal as the conversation goes on, which
+        // would replace the tab name we chose. Set it ourselves and tell
+        // Claude to leave it alone.
+        cmd.env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        if unsafe { libc::isatty(1) } == 1 {
+            let clean: String = spec.title.chars().filter(|c| !c.is_control()).collect();
+            print!("\x1b]0;{clean}\x07");
+            let _ = std::io::stdout().flush();
+        }
+    }
+    let err = cmd.exec();
+    Err(anyhow::Error::new(err).context(format!("exec claude in {}", spec.cwd)))
+}
+
+fn json_str(s: &str) -> String {
+    // A JSON string is a valid YAML double-quoted scalar.
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Warp can't take a command on its command line, so write a Tab Config that
+/// cd's and runs `ccx --run-handoff`, then open it: `warp://tab_config/<name>`
+/// opens as a new tab in the active window (and a new window only if none is open).
+pub fn spawn_warp(spec: &HandoffSpec) -> Result<()> {
+    let spec_path = write_spec(spec)?;
+    let exe = std::env::current_exe().context("locate ccx binary")?;
+    let cmd = format!(
+        "{} --run-handoff {}",
+        shell_quote(&exe.to_string_lossy()),
+        shell_quote(&spec_path.to_string_lossy())
+    );
+    let data = dirs::data_dir().context("no data dir")?.join("warp-terminal");
+    let dir = data.join("tab_configs");
+    fs::create_dir_all(&dir).context("create warp tab_configs dir")?;
+    let title = if spec.title.is_empty() { "ccx" } else { &spec.title };
+    // JSON string escapes are valid TOML basic-string escapes.
+    let toml = format!(
+        "name = \"ccx handoff\"\ntitle = {}\n\n[[panes]]\nid = \"main\"\ntype = \"terminal\"\ndirectory = {}\ncommands = [{}]\n",
+        json_str(title),
+        json_str(&spec.cwd),
+        json_str(&cmd)
+    );
+    fs::write(dir.join("ccx_handoff.toml"), toml).context("write warp tab config")?;
+    // Earlier versions used a launch configuration, which always opens a new window.
+    let _ = fs::remove_file(data.join("launch_configurations").join("ccx-handoff.yaml"));
+    open_url("warp://tab_config/ccx_handoff")
+}
+
+/// Open `spec` in `terminal` ("warp", "clipboard", or one of the terminals
+/// `spawn_terminal` knows). Returns a message for the user.
+pub fn open_spec(terminal: &str, spec: &HandoffSpec) -> Result<String> {
+    match terminal {
+        "clipboard" => {
+            let cmd = format!("cd {} && {}", shell_quote(&spec.cwd), spec.shell_command());
+            let mut cb = arboard::Clipboard::new().context("open clipboard")?;
+            cb.set_text(cmd).context("set clipboard text")?;
+            Ok("command copied — paste into your terminal".to_string())
+        }
+        "warp" => {
+            spawn_warp(spec)?;
+            Ok("opened Warp tab".to_string())
+        }
+        other => {
+            spawn_terminal_cmd(other, &spec.cwd, &spec.shell_command())?;
+            Ok(format!("launched {other} at {}", spec.cwd))
+        }
+    }
 }
